@@ -126,8 +126,13 @@ def _store_call(fn, *args):
 
 # --- Routes ------------------------------------------------------------
 @app.get("/health")
-def health():
-    """Used later for K8s liveness/readiness probes."""
+async def health():
+    """K8s liveness/readiness probe。
+
+    刻意用 async def:它不做任何阻塞呼叫,直接跑在事件迴圈上,不佔執行緒池。
+    /chat 是同步 def,會佔滿執行緒池(約 40 條);如果這裡也是 def,池子滿時 probe 會跟著排隊,
+    連續失敗就會被 K8s 判定不健康、移出 Service 甚至重啟(Day 27 之後的並行模擬確認過)。
+    注意:這個函式裡絕對不能加任何阻塞呼叫(查資料庫、讀檔、sleep),否則會卡住整個事件迴圈。"""
     return {"status": "ok"}
 
 
