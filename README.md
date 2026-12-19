@@ -157,7 +157,11 @@ so the backend falls back to an in-process dict. Use AKS to see the real MongoDB
 
 Secrets are created by hand and **never committed**: `chatbot-secret` (Gemini key), `mongo-secret`, `langsmith-secret`,
 and `gitlab-registry` (deploy token for pulling images). The GitLab project needs a masked CI variable `CI_PUSH_TOKEN`
-(project access token, Maintainer, `write_repository`).
+(a project access token with Maintainer role and `write_repository` where your GitLab tier allows it; on the Free tier use a
+personal access token with `write_repository`, optionally a fine-grained one limited to this project with Code: Download + Push).
+The release job uses it to push the new image tag, and **it expires** (365 days at most). When it does, tests and builds still
+pass but the release job fails with 401 and nothing new is deployed. Put the expiry date in your calendar and rotate the token
+before it passes.
 
 ```bash
 helm install argocd argo/argo-cd -n argocd --create-namespace -f argocd/values.yaml

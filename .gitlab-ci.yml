@@ -98,6 +98,8 @@ build-frontend:
 # 接著 ArgoCD 偵測到 git 變了,自己把新版本部署上去。
 #
 # 要先在 GitLab 專案設 CI 變數 CI_PUSH_TOKEN(專案 access token,Maintainer、write_repository,勾 Masked)。
+# 免費版沒有 project access token 時,改用個人 access token(write_repository)。token 會過期:過期後 test/build 仍是綠的,
+# 但這個 job 會 401 失敗、不會有新版本部署。到期日請另外記下,到期前換掉。
 # commit 訊息帶 [skip ci]:這個 commit 只改 tag,不該再觸發一輪 pipeline(否則會無限循環)。
 # 因為 test、build 兩個 stage 都綠了才會跑到這裡,測試失敗的版本永遠不會被寫進 values.yaml。
 bump-image-tag:
