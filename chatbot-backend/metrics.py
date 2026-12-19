@@ -74,6 +74,11 @@ REDIS_BREAKER_DEGRADED = Counter(
     "redis_breaker_degraded_requests_total", "Redis operations skipped because the breaker was open"
 )
 
+# 樂觀鎖的版本衝突:retried = 重讀後重試;exhausted = 重試用完,回 409。
+VERSION_CONFLICTS = Counter(
+    "conversation_version_conflicts_total", "Optimistic-lock conflicts on conversation writes", ["outcome"]
+)
+
 
 def init_series(model: str) -> None:
     """啟動時把已知的時間序列先建立成 0。
@@ -84,7 +89,7 @@ def init_series(model: str) -> None:
     預先建立可以兩個問題一起避免。
     """
     for method, path, statuses in (
-        ("POST", "/chat", ("200", "401", "404", "422", "500", "502", "503")),
+        ("POST", "/chat", ("200", "401", "404", "409", "422", "500", "502", "503")),
         ("GET", "/health", ("200",)),
         ("GET", "/conversations", ("200", "401", "422", "503")),
         ("GET", "/conversations/{conversation_id}", ("200", "401", "404", "422", "503")),
@@ -100,6 +105,8 @@ def init_series(model: str) -> None:
     for result in ("hit", "miss", "error"):
         CACHE_REQUESTS.labels(result)
     REDIS_BREAKER_STATE.set(0)
+    for outcome in ("retried", "exhausted"):
+        VERSION_CONFLICTS.labels(outcome)
     for token_type in ("input", "output", "cache_read"):
         LLM_TOKENS.labels(model, token_type)
 

@@ -45,6 +45,9 @@ Deploys initially produced 502s. When a pod is deleted, removal from the Service
 ### 10. MongoDB: majority writes, primary reads
 A write is confirmed once 2 of 3 members have it, so a failover cannot lose it. Reads go to the primary because the next turn needs what was just written, and a secondary may lag. The members' key file is derived from the root password to avoid another hand-made Secret; production should use a separate random key. Numbers in [mongo-failover-drill.md](mongo-failover-drill.md).
 
+### 11. Optimistic, not pessimistic, locking
+Conflicts on one conversation are rare, and a lock would have to be held during the whole LLM call. A version check costs no extra round trip. Details in [optimistic-locking.md](optimistic-locking.md).
+
 ## Part 2 — Known limitations (stated honestly)
 
 ### Release pipeline
@@ -63,7 +66,7 @@ A write is confirmed once 2 of 3 members have it, so a failover cannot lose it. 
 - **"Stop" only works in the browser.** The browser stops waiting, but the backend Gemini call still finishes, the tokens are still spent, and the answer is still saved to MongoDB. True cancellation would need the backend to detect the disconnect and cancel the call (not done).
 - The frontend does not render Markdown (it only handles code blocks), so Gemini's `**bold**` and list markers show as raw text.
 - File upload in the "+" menu is placeholder UI. The backend does not accept files, so the frontend blocks sending with an attachment instead of silently dropping it. Search filters titles client-side (up to 50 conversations).
-- **Concurrent requests on the same conversation are not locked.** In rare cases Redis and MongoDB ordering can differ briefly; the TTL heals it.
+- **Concurrent requests on one conversation are detected, not queued.** Both messages are kept, but the second answer was generated without seeing the first, and under constant contention requests get 409 ([optimistic-locking.md](optimistic-locking.md)).
 
 ### Security
 - **No real authentication.** Identity is a name the user types (`X-User-Id` header), with no password or signature, so anyone who types another person's name can read or delete their conversations. This is a deliberate scope decision: the project is about operations, not auth, and it is demo-only. Every endpoint gets identity only through `current_user()`, so moving to JWT/OAuth means changing that one function.
@@ -80,6 +83,6 @@ A write is confirmed once 2 of 3 members have it, so a failover cannot lose it. 
 - The cost-alert baseline means little when history is short, so the alert mostly relies on its absolute floor (see [SLO.md](SLO.md)).
 
 ### Testing
-- Unit and API tests use fakeredis and a fake collection. **There are no integration tests against real MongoDB or Redis.** Multi-replica consistency is verified on the cluster with `scripts/memory_test.py`, not in CI.
+- Unit and API tests use fakeredis and a fake collection. **CI has no integration tests against real MongoDB or Redis.** The optimistic-lock tests can run against a real MongoDB locally. Multi-replica consistency is verified on the cluster with `scripts/memory_test.py`, not in CI.
 - The root `docker-compose.yml` is an early local setup with no Redis and no MongoDB connection, so it does not represent the real stack.
 - Gemini is replaced by a fake LLM in tests. Real model behaviour (timeouts, 429) was only verified in manual drills.

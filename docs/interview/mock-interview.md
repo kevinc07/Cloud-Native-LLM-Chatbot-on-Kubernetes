@@ -77,7 +77,7 @@ The cache is optional: if Redis disappears the service still works. Writes go to
 I try to delete the key so the next read rebuilds it from MongoDB, and the TTL is the last safety net. The Redis update uses `WATCH`/`MULTI`, so a concurrent change makes the transaction retry instead of overwriting.
 
 **Q: How do you handle cache invalidation and consistency?**
-Writes update or invalidate the key; keys have a 30-minute TTL; the model always receives the last 20 messages whether the cache hits or misses, so the cache affects latency, never the answer. A known gap: two concurrent requests on the same conversation aren't locked.
+Writes update or invalidate the key; keys have a 30-minute TTL; the model always receives the last 20 messages whether the cache hits or misses, so the cache affects latency, never the answer. Two concurrent requests on the same conversation are caught by a `version` check in MongoDB (optimistic locking): the loser retries up to 3 times, then gets 409.
 
 **Q: Why not a LangGraph checkpointer?**
 I only need "send the last N messages". No branching, tool loops or human-in-the-loop. A checkpointer would add a state format and migrations without adding a feature.

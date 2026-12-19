@@ -124,10 +124,10 @@ def test_cache_does_not_bypass_ownership(client, mongo_store):
 
 
 def test_race_for_same_new_id_loser_gets_404(client, mongo_store, monkeypatch):
-    """兩人同時搶同一個新 id:get_owner 都看到「不存在」,輸的在 upsert 被唯一索引擋下。"""
+    """兩人同時搶同一個新 id:get_meta 都看到「不存在」,輸的在 upsert 被唯一索引擋下。"""
     store, col = mongo_store
     assert say(client, alice(), "I was first", cid="shared-id").status_code == 200
-    monkeypatch.setattr(store, "get_owner", lambda cid: None)  # 模擬 bob 檢查時還沒看到 alice 的寫入
+    monkeypatch.setattr(store, "get_meta", lambda cid: None)  # 模擬 bob 檢查時還沒看到 alice 的寫入
     assert say(client, bob(), "me too", cid="shared-id").status_code == 404
     assert col.docs["shared-id"]["user_id"] == "alice"
 

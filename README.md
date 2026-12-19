@@ -18,6 +18,7 @@ Every claim below links to a measured result.
 | **Circuit breaker** | After repeated Redis failures the backend skips Redis and reads MongoDB directly, then probes every 30 s and recovers by itself. Metrics and an alert included. | [circuit-breaker-drill.md](docs/circuit-breaker-drill.md): median latency with Redis unreachable **1,548 ms → 24 ms**, **0 errors** (local k3s). |
 | **Database failover** | 3-member MongoDB replica set with majority writes and primary reads. One values switch returns to a single node for local use. | [mongo-failover-drill.md](docs/mongo-failover-drill.md): primary crashed 3 times, writes resumed in **10.2–10.6 s**, **0 acknowledged messages lost** (local k3s). |
 | **Backup & restore** | Scripts for `mongodump`/`mongorestore` with timestamped files, integrity check and rotation, plus defined RPO/RTO. | [backup-restore-drill.md](docs/backup-restore-drill.md): deleted database of 20,018 conversations restored in **1.0–1.4 s** with an **identical content hash**, 3 of 3 rounds (local k3s). |
+| **Concurrent writes** | Optimistic locking with a `version` field: conflicts are detected, retried up to 3 times, then rejected with 409. | [optimistic-locking.md](docs/optimistic-locking.md): 10 writers on one conversation, **0 lost and 0 duplicated** messages; 169 of 500 requests got 409 in that worst case (local k3s). |
 | **Kubernetes ops** | Helm chart with requests/limits, HPA (1–5), readiness/liveness probes, `preStop` graceful shutdown, per-IP rate limiting at the ingress. | `mychart/` |
 | **Config automation** | An Ansible playbook validates input, edits the ConfigMap values in git, and lets ArgoCD roll it out (idempotent, `--check --diff` preview). | [ansible/README.md](ansible/README.md) |
 
@@ -25,7 +26,7 @@ Every claim below links to a measured result.
 
 ```
                        ┌──────────────────── GitLab ─────────────────────┐
-  git push ──────────► │ test     pytest (46 tests), helm lint/template  │
+  git push ──────────► │ test     pytest (81 tests), helm lint/template  │
                        │ build    arm64 images → GitLab Container Registry│
                        │ release  commit new SHA tag to values.yaml      │
                        └───────────────────────┬─────────────────────────┘
@@ -128,7 +129,7 @@ az aks stop -g rg-chatbot-dev -n aks-chatbot-dev
 
 | Path | Contents |
 |---|---|
-| `chatbot-backend/` | FastAPI service, `chat_store.py` (MongoDB + Redis), `llm_client.py` (timeout/retry policy), `metrics.py`, `tests/` (46 tests) |
+| `chatbot-backend/` | FastAPI service, `chat_store.py` (MongoDB + Redis), `llm_client.py` (timeout/retry policy), `metrics.py`, `tests/` (81 tests, plus 9 that need a real MongoDB) |
 | `chatbot-frontend/` | React 19 + Vite + Tailwind v4 UI served by nginx |
 | `mychart/` | Helm chart: deployments, HPA, Redis, MongoDB StatefulSet, ingress, ServiceMonitor, PrometheusRule, Grafana dashboard |
 | `argocd/` | ArgoCD install values and the `Application` |

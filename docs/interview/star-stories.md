@@ -19,7 +19,7 @@ Tip: tell each story in about 2 minutes. Situation + Task in 2–3 sentences, mo
   - I made MongoDB the single source of truth and added Redis as a cache-aside layer: read Redis, fall back to MongoDB on a miss and refill, and fall back to MongoDB if Redis is down. Writes go to MongoDB first and only then update Redis, using a `WATCH`/`MULTI` transaction.
   - I wrote unit tests with fakeredis for hit, miss, Redis-down and write-failure paths.
 - **Result:** After the fix, history grew by exactly 2 per turn no matter which pod answered. In the later Redis outage drill, all 15 requests during the outage returned 200 with full history.
-- **Limitation / what I'd do next:** Concurrent requests on the same conversation are not locked. A Redis outage used to cost ~1 s per request; I later added a circuit breaker ([drill](../circuit-breaker-drill.md)).
+- **Limitation / what I'd do next:** Concurrent writes to one conversation were not detected at first; I later added optimistic locking ([details](../optimistic-locking.md)). A Redis outage used to cost ~1 s per request; I later added a circuit breaker ([drill](../circuit-breaker-drill.md)).
 
 ## 2. Getting deployments to zero errors
 **Maps to:** readiness/liveness probes, graceful shutdown, end-to-end GitOps verification

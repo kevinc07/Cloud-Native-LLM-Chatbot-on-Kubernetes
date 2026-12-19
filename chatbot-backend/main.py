@@ -9,7 +9,7 @@ from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from chat_store import ChatHistoryStore, DuplicateKeyError, PyMongoError
+from chat_store import ChatHistoryStore, DuplicateKeyError, PyMongoError, VersionConflict
 from llm_client import RetryPolicy, invoke_with_retry
 from metrics import (
     LLM_LATENCY,
@@ -165,12 +165,15 @@ def chat(req: ChatRequest, response: Response, x_user_id: Optional[str] = Header
 
     user_id = current_user(x_user_id, req.user_id)
     conversation_id = req.conversation_id or uuid.uuid4().hex
+    version = 0  # 樂觀鎖:讀歷史之前看到的版本,寫入時帶回去比對(0 = 新對話)
     if req.conversation_id:
         # 擁有者檢查要在讀快取「之前」:快取只用 conversation_id 當 key,先讀會繞過權限。
         # 不是自己的一律回 404(不是 403),避免洩漏「這個 id 存在」。
-        owner = _store_call(store.get_owner, conversation_id)
-        if owner is not None and owner != user_id:
-            raise HTTPException(status_code=404, detail="conversation not found")
+        meta = _store_call(store.get_meta, conversation_id)
+        if meta is not None:
+            owner, version = meta
+            if owner != user_id:
+                raise HTTPException(status_code=404, detail="conversation not found")
     stored = _store_call(store.get_history, conversation_id)
     history = [
         (HumanMessage if m["role"] == "user" else AIMessage)(content=m["content"])
@@ -207,10 +210,12 @@ def chat(req: ChatRequest, response: Response, x_user_id: Optional[str] = Header
     # 寫入順序固定「先寫 Mongo」——它是唯一的 source of truth,成功後才更新 Redis。
     # 寫失敗就回 503、快取不動,避免「使用者看到回覆但紀錄沒存」。
     try:
-        store.append_turn(conversation_id, user_id, req.message, reply)
+        store.append_turn(conversation_id, user_id, req.message, reply, expected_version=version)
     except DuplicateKeyError:
         # 兩人同時搶同一個新 id、輸的那一方
         raise HTTPException(status_code=404, detail="conversation not found")
+    except VersionConflict:
+        raise HTTPException(status_code=409, detail="conversation was modified concurrently, please retry")
     except PyMongoError as e:
         print(f"[mongo] append_turn failed: {e}", flush=True)
         raise HTTPException(status_code=503, detail="conversation store unavailable")

@@ -14,11 +14,13 @@ main.py 只呼叫這裡的 get_history / append_turn,不直接碰 pymongo 或 re
 Redis 的每個指令都經過 circuit breaker(circuit_breaker.py):Redis 壞掉時直接跳過,不讓每個請求都等逾時。
 
 不變的規則:無論命中與否,送給 LLM 的永遠是「最近 N 則」——快取只影響延遲,不影響模型看到的內容。
-已知限制:同一段對話的併發請求沒有加鎖,極端情況下 Redis 與 Mongo 的順序可能暫時不一致(TTL 到期後自癒)。
+同一段對話同時寫入:用 version 欄位做樂觀鎖(見 append_turn),偵測到衝突就重試並作廢快取。
 """
 import json
 import os
+import random
 import threading
+import time
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote_plus
@@ -28,13 +30,23 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from redis.exceptions import RedisError
 
 from circuit_breaker import ALLOW, DENY, PROBE, STATE_VALUE, CircuitBreaker
-from metrics import CACHE_REQUESTS, REDIS_BREAKER_DEGRADED, REDIS_BREAKER_STATE, REDIS_BREAKER_TRIPS
+from metrics import (
+    CACHE_REQUESTS,
+    REDIS_BREAKER_DEGRADED,
+    REDIS_BREAKER_STATE,
+    REDIS_BREAKER_TRIPS,
+    VERSION_CONFLICTS,
+)
 
-__all__ = ["ChatHistoryStore", "PyMongoError", "DuplicateKeyError"]
+__all__ = ["ChatHistoryStore", "PyMongoError", "DuplicateKeyError", "VersionConflict"]
 
 KEY_PREFIX = "chat:"
 TITLE_MAX_CHARS = 30
 DIRTY_MAX = 10_000  # breaker 跳閘期間記住「快取可能過期」的對話數上限,超過就退回 SCAN 清理
+
+
+class VersionConflict(Exception):
+    """同一段對話一直有別人搶先寫入,重試次數用完。呼叫端回 409。"""
 
 
 class _Bypassed(Exception):
@@ -84,12 +96,13 @@ def make_breaker() -> CircuitBreaker:
 
 
 class ChatHistoryStore:
-    def __init__(self, col=None, redis_client=None, ttl_seconds=1800, max_messages=20, breaker=None):
+    def __init__(self, col=None, redis_client=None, ttl_seconds=1800, max_messages=20, breaker=None, write_retries=3):
         # col=None(沒設 Mongo,例如本機直接跑)→ 退回程序內的 dict,只供開發用。
         self._col = col
         self._redis = redis_client
         self._ttl = ttl_seconds
         self._max = max_messages
+        self._write_retries = write_retries  # 版本衝突時最多重試幾次(不含第一次)
         self._index_ready = False
         self._local: dict[str, list[dict]] = {}
         self._local_meta: dict[str, dict] = {}  # 無 Mongo 時:cid → {user_id, title, updated_at}
@@ -149,6 +162,7 @@ class ChatHistoryStore:
             ttl_seconds=int(os.getenv("REDIS_TTL_SECONDS", "1800")),
             max_messages=int(os.getenv("HISTORY_MAX_MESSAGES", "20")),
             breaker=breaker,
+            write_retries=int(os.getenv("CHAT_WRITE_RETRIES", "3")),
         )
 
     # ---- Redis 呼叫的統一入口(circuit breaker)---------------------------------------
@@ -272,10 +286,20 @@ class ChatHistoryStore:
 
     # ---- 寫 ---------------------------------------------------------------
     def append_turn(
-        self, conversation_id: str, user_id: str, user_text: str, bot_text: str
-    ) -> None:
-        """把一輪對話(user + bot 兩則)寫進 Mongo,成功後更新快取。
-        Mongo 寫入失敗會丟 PyMongoError,由呼叫端決定怎麼處理。"""
+        self,
+        conversation_id: str,
+        user_id: str,
+        user_text: str,
+        bot_text: str,
+        expected_version: Optional[int] = None,
+    ) -> int:
+        """把一輪對話(user + bot 兩則)寫進 Mongo,成功後更新快取,回傳新的 version。
+
+        樂觀鎖:expected_version 是「讀歷史時看到的版本」(None = 現在才讀)。寫入的 filter 帶著它,
+        版本對不上代表期間有人先寫了 → 重讀版本再試,最多重試 write_retries 次,還是不行就丟 VersionConflict。
+        重試只重做「寫入」,不會重新呼叫 LLM(理由見 docs/design.md)。
+
+        Mongo 寫入失敗會丟 PyMongoError;對話屬於別人會丟 DuplicateKeyError。"""
         if not self.enabled:
             hist = self._local.setdefault(conversation_id, [])
             hist += [
@@ -286,19 +310,65 @@ class ChatHistoryStore:
             now = datetime.now(timezone.utc)
             meta = self._local_meta.setdefault(
                 conversation_id,
-                {"user_id": user_id, "title": _make_title(user_text), "created_at": now},
+                {"user_id": user_id, "title": _make_title(user_text), "created_at": now, "version": 0},
             )
             meta["updated_at"] = now
-            return
+            meta["version"] += 1
+            return meta["version"]
 
         self.ensure_index()
+        version = expected_version
+        if version is None:
+            meta = self._read_meta(conversation_id)
+            version = meta[1] if meta else 0
+        conflicted = False
+        for attempt in range(self._write_retries + 1):
+            try:
+                if self._try_append(conversation_id, user_id, user_text, bot_text, version):
+                    break
+                meta = self._read_meta(conversation_id)
+            except DuplicateKeyError:
+                raise
+            except PyMongoError:
+                # 結果不明的寫入:例如 primary 已寫入、但在逾時前沒等到 majority 確認。Mongo 裡可能「已經有」這一輪,
+                # 快取卻沒有 → 作廢快取,下次從 Mongo 重建,不猜哪一邊是對的。也不在這裡重試,避免寫兩次。
+                self._drop_cache(conversation_id)
+                raise
+            if meta and meta[0] != user_id:
+                raise DuplicateKeyError("conversation belongs to another user")
+            if meta is None and version > 0:
+                # 讀歷史之後對話被刪了:不能重試成「新建」,否則刪掉的對話會復活
+                raise VersionConflict(conversation_id)
+            conflicted = True
+            if attempt == self._write_retries:
+                VERSION_CONFLICTS.labels("exhausted").inc()
+                raise VersionConflict(conversation_id)
+            VERSION_CONFLICTS.labels("retried").inc()
+            print(f"[mongo] version conflict on {conversation_id}: expected {version}, retrying", flush=True)
+            version = meta[1] if meta else 0
+            time.sleep(random.uniform(0, 0.02) * (attempt + 1))  # 錯開,避免同時撞在一起的請求又同時重試
+
+        if conflicted:
+            # 有人同時在寫:兩邊各自更新快取的先後,不保證和 Mongo 的順序一樣 → 作廢,從 Mongo 重建
+            self._drop_cache(conversation_id)
+        elif self._redis is not None:
+            self._update_cache(conversation_id, user_text, bot_text)
+        return version + 1
+
+    def _try_append(self, conversation_id: str, user_id: str, user_text: str, bot_text: str, version: int) -> bool:
+        """版本相符才寫入(比對與寫入是 Mongo 的單一原子操作)。True = 寫成功,False = 版本不符。"""
         now = datetime.now(timezone.utc)
-        # filter 同時帶 user_id:對話已存在但屬於別人時,upsert 會變成「插入」並撞上
-        # conversation_id 的唯一索引 → DuplicateKeyError,呼叫端回 404。這是擁有者檢查的最後一道原子防線
-        # (main.py 先用 get_owner 擋掉絕大多數情況,這裡處理兩人同時搶同一個新 id 的競態)。
+        new = version == 0
+        # version 0 = 新對話,或加入 version 欄位之前的舊資料(欄位不存在,用 None 比對得到)。
+        # 只有這種情況才 upsert:其他版本找不到就是衝突,不能順手建出一份新的。
+        flt = {
+            "conversation_id": conversation_id,
+            "user_id": user_id,
+            "version": {"$in": [0, None]} if new else version,
+        }
         try:
-            self._col.update_one(
-                {"conversation_id": conversation_id, "user_id": user_id},
+            res = self._col.update_one(
+                flt,
                 {
                     "$setOnInsert": {
                         "title": _make_title(user_text),
@@ -315,27 +385,28 @@ class ChatHistoryStore:
                         }
                     },
                     "$set": {"updated_at": now},
+                    "$inc": {"version": 1},
                 },
-                upsert=True,
+                upsert=new,
             )
         except DuplicateKeyError:
-            raise
-        except PyMongoError:
-            # 結果不明的寫入:例如 primary 已寫入、但在逾時前沒等到 majority 確認。Mongo 裡可能「已經有」這一輪,
-            # 快取卻沒有 → 作廢快取,下次從 Mongo 重建,不猜哪一邊是對的。
-            self._drop_cache(conversation_id)
-            raise
-        if self._redis is not None:
-            self._update_cache(conversation_id, user_text, bot_text)
+            # upsert 變成「插入」並撞上 conversation_id 唯一索引:同一個人搶先建好了(= 版本衝突),
+            # 或這個 id 是別人的。由 append_turn 重讀後分辨。
+            return False
+        return res.matched_count == 1 or res.upserted_id is not None
 
     # ---- 對話列表 / 擁有者(Day 28:一個使用者多段對話)-------------------------
-    def get_owner(self, conversation_id: str) -> Optional[str]:
-        """這段對話屬於誰;不存在回 None。Mongo 失敗會丟 PyMongoError。"""
+    def get_meta(self, conversation_id: str) -> Optional[tuple[str, int]]:
+        """(擁有者, version);不存在回 None。Mongo 失敗會丟 PyMongoError。
+        要在讀歷史「之前」呼叫:之後若有人寫入,版本就會對不上,append_turn 才偵測得到。"""
         if not self.enabled:
             meta = self._local_meta.get(conversation_id)
-            return meta["user_id"] if meta else None
-        doc = self._col.find_one({"conversation_id": conversation_id}, {"_id": 0, "user_id": 1})
-        return doc.get("user_id") if doc else None
+            return (meta["user_id"], meta["version"]) if meta else None
+        return self._read_meta(conversation_id)
+
+    def _read_meta(self, conversation_id: str) -> Optional[tuple[str, int]]:
+        doc = self._col.find_one({"conversation_id": conversation_id}, {"_id": 0, "user_id": 1, "version": 1})
+        return (doc.get("user_id"), doc.get("version") or 0) if doc else None
 
     def list_conversations(self, user_id: str, limit: int = 50) -> list[dict]:
         """某使用者的對話,最近更新的在前。標題缺(舊資料)就取第一則訊息。"""
