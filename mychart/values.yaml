@@ -64,10 +64,23 @@ hpa:
 mongo:
   image: mongo:7
   storageClass: managed-csi
-  storage: 5Gi
+  storage: 5Gi                # 每個節點各一顆
   # 事先用 kubectl create secret 建立,含 MONGO_INITDB_ROOT_USERNAME / PASSWORD
   secretName: mongo-secret
   db: chatbot
+  # 3 節點 replica set。本機或想省資源:--set mongo.replicaSet.enabled=false 就回到單節點。
+  replicaSet:
+    enabled: true
+    name: rs0
+    members: 3                # 奇數;3 個可以容忍掛 1 個(majority = 2)
+  writeConcern: majority      # 多數節點確認才算寫成功:已確認的寫入不會因 failover 消失
+  writeTimeoutMs: 5000        # 拿不到 majority 時最多等 5 秒就回錯(503),不無限等
+  readPreference: primary     # 讀最新的;讀 secondary 可能少看到剛寫入的那一輪對話
+  serverSelectionTimeoutMs: 15000  # 選舉期間等新 primary。要大於 crash 後的選舉時間(實測 10.1~10.8 秒);設 10 秒會剛好差一點而回 503
+  wiredTigerCacheGB: 0.25     # 不設的話每個 mongod 會依 node 記憶體(8GB)抓好幾 GB,三個擠同一台會爆
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 640Mi }
 
 # Day 20:Redis 快取(cache-aside)。資料真相在 mongo,這裡丟了可重建。
 redis:

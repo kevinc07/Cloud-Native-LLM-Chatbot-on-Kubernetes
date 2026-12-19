@@ -7,9 +7,11 @@ main.py 只呼叫這裡的 get_history / append_turn,不直接碰 pymongo 或 re
     2. 沒命中(miss:過期、冷啟動、新對話)→ 從 Mongo 讀最近 N 則 → 回填 Redis 並設 TTL。
     3. Redis 連不上 → 降級為直讀 Mongo(變慢但不壞),不回填,記一筆 error。
 寫入(append_turn):
-    1. 先寫 Mongo(唯一的 source of truth)。失敗就丟例外,呼叫端回 503,快取完全不動。
+    1. 先寫 Mongo(唯一的 source of truth)。失敗就丟例外,呼叫端回 503;寫入結果不明(逾時)所以作廢該對話的快取。
     2. Mongo 成功後更新 Redis:key 還在就 append + 截斷 + 重設 TTL;key 不在就不寫(下次讀取從 Mongo 重建)。
        寫 Redis 失敗就嘗試 DEL 該 key,只記 log、不中斷服務;TTL 是最後一道保險。
+
+Redis 的每個指令都經過 circuit breaker(circuit_breaker.py):Redis 壞掉時直接跳過,不讓每個請求都等逾時。
 
 不變的規則:無論命中與否,送給 LLM 的永遠是「最近 N 則」——快取只影響延遲,不影響模型看到的內容。
 已知限制:同一段對話的併發請求沒有加鎖,極端情況下 Redis 與 Mongo 的順序可能暫時不一致(TTL 到期後自癒)。
@@ -37,6 +39,32 @@ DIRTY_MAX = 10_000  # breaker 跳閘期間記住「快取可能過期」的對�
 
 class _Bypassed(Exception):
     """breaker 跳閘中,這次沒有碰 Redis。不是錯誤,呼叫端直接走降級路徑。"""
+
+
+def build_mongo_uri(host: str, port: str, username: str, password: str) -> str:
+    """單節點:MONGO_HOST=mongo。Replica set:MONGO_HOST 放逗號分隔的多個節點,並設 MONGO_REPLICA_SET。
+
+    replica set 模式下:
+      - 把所有節點列給 driver,它自己找出 primary、failover 後自動換(不需要負載平衡器)。
+      - w=majority:寫入要「多數節點(3 個裡的 2 個)」確認才算成功。primary 當場掛掉時,已回報成功的寫入
+        不會在選舉後消失(沒有 majority 確認的寫入,新 primary 可能沒有,會被 rollback)。代價是寫入多等一次複製。
+      - wTimeoutMS:拿不到 majority 時最多等這麼久就回錯,不無限等(例如 3 個節點掛了 2 個)。
+      - readPreference=primary(預設):讀到的一定是最新的。讀 secondary 會有複製延遲,
+        而這個服務「寫完馬上讀」(下一輪對話立刻要用剛寫入的歷史),過期的讀取會讓模型少看到最近的對話。
+      - retryWrites / retryReads:選舉期間遇到可重試的錯誤,driver 自動重試一次。
+    """
+    hosts = ",".join(h.strip() if ":" in h else f"{h.strip()}:{port}" for h in host.split(",") if h.strip())
+    uri = f"mongodb://{quote_plus(username)}:{quote_plus(password)}@{hosts}/?authSource=admin"
+    replica_set = os.getenv("MONGO_REPLICA_SET", "")
+    if replica_set:
+        uri += (
+            f"&replicaSet={replica_set}"
+            f"&w={os.getenv('MONGO_WRITE_CONCERN', 'majority')}"
+            f"&wTimeoutMS={os.getenv('MONGO_WRITE_TIMEOUT_MS', '5000')}"
+            f"&readPreference={os.getenv('MONGO_READ_PREFERENCE', 'primary')}"
+            "&retryWrites=true&retryReads=true"
+        )
+    return uri
 
 
 def make_breaker() -> CircuitBreaker:
@@ -96,9 +124,8 @@ class ChatHistoryStore:
         if host and username and password:
             # 帳密要 URL-encode,密碼含 @ : / 之類字元時才不會把 URI 弄壞。
             client = MongoClient(
-                f"mongodb://{quote_plus(username)}:{quote_plus(password)}"
-                f"@{host}:{port}/?authSource=admin",
-                serverSelectionTimeoutMS=3000,
+                build_mongo_uri(host, port, username, password),
+                serverSelectionTimeoutMS=int(os.getenv("MONGO_SERVER_SELECTION_TIMEOUT_MS", "3000")),
             )
             col = client[db]["conversations"]
 
@@ -269,27 +296,35 @@ class ChatHistoryStore:
         # filter 同時帶 user_id:對話已存在但屬於別人時,upsert 會變成「插入」並撞上
         # conversation_id 的唯一索引 → DuplicateKeyError,呼叫端回 404。這是擁有者檢查的最後一道原子防線
         # (main.py 先用 get_owner 擋掉絕大多數情況,這裡處理兩人同時搶同一個新 id 的競態)。
-        self._col.update_one(
-            {"conversation_id": conversation_id, "user_id": user_id},
-            {
-                "$setOnInsert": {
-                    "title": _make_title(user_text),
-                    "created_at": now,
-                    "summary": None,
-                    "summarized_up_to": 0,
+        try:
+            self._col.update_one(
+                {"conversation_id": conversation_id, "user_id": user_id},
+                {
+                    "$setOnInsert": {
+                        "title": _make_title(user_text),
+                        "created_at": now,
+                        "summary": None,
+                        "summarized_up_to": 0,
+                    },
+                    "$push": {
+                        "messages": {
+                            "$each": [
+                                {"role": "user", "content": user_text, "ts": now},
+                                {"role": "assistant", "content": bot_text, "ts": now},
+                            ]
+                        }
+                    },
+                    "$set": {"updated_at": now},
                 },
-                "$push": {
-                    "messages": {
-                        "$each": [
-                            {"role": "user", "content": user_text, "ts": now},
-                            {"role": "assistant", "content": bot_text, "ts": now},
-                        ]
-                    }
-                },
-                "$set": {"updated_at": now},
-            },
-            upsert=True,
-        )
+                upsert=True,
+            )
+        except DuplicateKeyError:
+            raise
+        except PyMongoError:
+            # 結果不明的寫入:例如 primary 已寫入、但在逾時前沒等到 majority 確認。Mongo 裡可能「已經有」這一輪,
+            # 快取卻沒有 → 作廢快取,下次從 Mongo 重建,不猜哪一邊是對的。
+            self._drop_cache(conversation_id)
+            raise
         if self._redis is not None:
             self._update_cache(conversation_id, user_text, bot_text)
 
@@ -366,14 +401,17 @@ class ChatHistoryStore:
         if res.deleted_count == 0:
             return False
         if self._redis is not None:
-            try:
-                self._rx(self._redis.delete, KEY_PREFIX + conversation_id)
-            except _Bypassed:
-                self._mark_dirty(conversation_id)  # 已刪的對話不能在 Redis 恢復後又「復活」
-            except RedisError as e:
-                self._mark_dirty(conversation_id)
-                print(f"[redis] delete failed (marked for cleanup, TTL as backstop): {e}", flush=True)
+            self._drop_cache(conversation_id)  # Redis 掛著時會記下來,恢復後再清:已刪的對話不能「復活」
         return True
+
+    def _drop_cache(self, conversation_id: str) -> None:
+        """作廢一段對話的快取。做不到(Redis 掛了 / breaker 跳閘)就記下來,恢復時再清;TTL 是最後兜底。"""
+        if self._redis is None:
+            return
+        try:
+            self._rx(self._redis.delete, KEY_PREFIX + conversation_id)
+        except (RedisError, _Bypassed):
+            self._mark_dirty(conversation_id)
 
     def _update_cache(self, conversation_id: str, user_text: str, bot_text: str) -> None:
         key = KEY_PREFIX + conversation_id
@@ -397,10 +435,7 @@ class ChatHistoryStore:
             self._mark_dirty(conversation_id)  # Mongo 已寫、Redis 沒更新:恢復時要清掉這個 key
         except RedisError as e:
             print(f"[redis] write failed, invalidating key: {e}", flush=True)
-            try:
-                self._rx(self._redis.delete, key)
-            except (RedisError, _Bypassed):
-                self._mark_dirty(conversation_id)  # 連 DEL 都失敗:恢復時清掉;TTL 是最後一道兜底
+            self._drop_cache(conversation_id)
 
 
 def _make_title(text: str) -> str:

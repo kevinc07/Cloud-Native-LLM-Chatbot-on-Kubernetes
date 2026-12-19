@@ -6,7 +6,14 @@ data:
   GEMINI_MODEL: {{ .Values.config.geminiModel | quote }}
   TEMPERATURE: {{ .Values.config.temperature | quote }}
   CORS_ORIGINS: {{ .Values.config.corsOrigins | quote }}
-  MONGO_HOST: "mongo"
+  MONGO_HOST: {{ include "chatbot.mongoHosts" . | quote }}
+{{- if .Values.mongo.replicaSet.enabled }}
+  MONGO_REPLICA_SET: {{ .Values.mongo.replicaSet.name | quote }}
+  MONGO_WRITE_CONCERN: {{ .Values.mongo.writeConcern | quote }}
+  MONGO_WRITE_TIMEOUT_MS: {{ .Values.mongo.writeTimeoutMs | quote }}
+  MONGO_READ_PREFERENCE: {{ .Values.mongo.readPreference | quote }}
+  MONGO_SERVER_SELECTION_TIMEOUT_MS: {{ .Values.mongo.serverSelectionTimeoutMs | quote }}
+{{- end }}
   MONGO_DB: {{ .Values.mongo.db | quote }}
   HISTORY_MAX_MESSAGES: {{ .Values.config.historyMaxMessages | quote }}
   MAX_OUTPUT_TOKENS: {{ .Values.config.maxOutputTokens | quote }}

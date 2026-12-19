@@ -1,14 +1,20 @@
 # MongoDB:對話紀錄的長期儲存(source of truth)。
-# 單一實例、無 HA(已知限制,Day 25-26 會寫進 README)。
+# 兩種模式(.Values.mongo.replicaSet.enabled):
+#   true  3 節點 replica set(預設,給叢集用):primary 掛了會自動選出新的 primary。
+#   false 單一節點,沒有 replica set(本機 / 極省資源時用)。
 # 帳密來自事先手動建立的 Secret(.Values.mongo.secretName),不寫在 chart 裡。
+{{- $rs := .Values.mongo.replicaSet }}
 apiVersion: v1
 kind: Service
 metadata:
   name: mongo
 spec:
   # clusterIP: None = headless service:不做負載平衡,而是讓 DNS 直接解析到 Pod,
-  # StatefulSet 需要它來提供穩定的網路身分(mongo-0.mongo)。
+  # StatefulSet 需要它來提供穩定的網路身分(mongo-0.mongo、mongo-1.mongo…)。
+  # replica set 成員之間、以及 driver 找 primary,都是用這些固定名字。
   clusterIP: None
+  # 成員在「還沒 Ready」時也要能互相解析到,否則 replica set 初始化 / 重新加入時彼此找不到。
+  publishNotReadyAddresses: true
   selector:
     app: mongo
   ports:
@@ -21,7 +27,7 @@ metadata:
   name: mongo
 spec:
   serviceName: mongo
-  replicas: 1
+  replicas: {{ include "chatbot.mongoMembers" . }}
   selector:
     matchLabels:
       app: mongo
@@ -30,9 +36,49 @@ spec:
       labels:
         app: mongo
     spec:
+      # 盡量分散到不同 node。單節點叢集上沒有效果(全部擠在同一台),多節點時才真的抗 node 故障。
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: mongo
+      {{- if $rs.enabled }}
+      # 成員之間的內部認證需要一份「大家都一樣」的 keyFile。這裡由 root 密碼推導(sha512),
+      # 這樣不用再多建一個 Secret;能拿到 root 密碼的人本來就有全部權限,所以不會擴大風險。
+      # 正式環境應改用獨立、隨機產生的 keyFile Secret(見 docs/design.md)。
+      initContainers:
+        - name: keyfile
+          image: "{{ .Values.mongo.image }}"
+          command: ["sh", "-c"]
+          args:
+            - |
+              printf 'mongo-rs-keyfile:%s' "$MONGO_INITDB_ROOT_PASSWORD" | sha512sum | cut -d' ' -f1 | base64 -w0 > /keyfile/keyfile
+              chown 999:999 /keyfile/keyfile && chmod 400 /keyfile/keyfile   # 999 = mongodb 使用者;權限太寬 mongod 會拒絕啟動
+          envFrom:
+            - secretRef:
+                name: {{ .Values.mongo.secretName }}
+          volumeMounts:
+            - name: keyfile
+              mountPath: /keyfile
+      {{- end }}
       containers:
         - name: mongo
           image: "{{ .Values.mongo.image }}"
+          {{- if $rs.enabled }}
+          # 只有 mongo-0 用官方 entrypoint 建立 root 帳號;其他成員的資料(含帳號)由 primary 同步過來,
+          # 不能自己先建一份,所以拿掉那兩個環境變數再啟動。
+          command: ["bash", "-c"]
+          args:
+            - |
+              if [ "${HOSTNAME##*-}" != "0" ]; then unset MONGO_INITDB_ROOT_USERNAME MONGO_INITDB_ROOT_PASSWORD; fi
+              exec docker-entrypoint.sh mongod --replSet {{ $rs.name }} --keyFile /etc/mongo-keyfile/keyfile --bind_ip_all --wiredTigerCacheSizeGB {{ .Values.mongo.wiredTigerCacheGB }}
+          {{- else }}
+          args: ["--bind_ip_all", "--wiredTigerCacheSizeGB", "{{ .Values.mongo.wiredTigerCacheGB }}"]
+          {{- end }}
           ports:
             - containerPort: 27017
           # MONGO_INITDB_ROOT_USERNAME / PASSWORD:只在資料目錄「第一次是空的」時
@@ -40,18 +86,30 @@ spec:
           envFrom:
             - secretRef:
                 name: {{ .Values.mongo.secretName }}
+          env:
+            # 給 scripts/backup.sh、restore.sh、mongo-rs-check.sh 在 Pod 裡用的連線目標(不是給 mongod 的)。
+            - name: MONGO_TOOLS_HOST
+              value: {{ include "chatbot.mongoToolsHost" . | quote }}
           volumeMounts:
             - name: mongo-data
               mountPath: /data/db
+            {{- if $rs.enabled }}
+            - name: keyfile
+              mountPath: /etc/mongo-keyfile
+              readOnly: true
+            {{- end }}
           readinessProbe:
             tcpSocket:
               port: 27017
             initialDelaySeconds: 5
             periodSeconds: 5
           resources:
-            requests:
-              cpu: 100m
-              memory: 256Mi
+            {{- toYaml .Values.mongo.resources | nindent 12 }}
+      {{- if $rs.enabled }}
+      volumes:
+        - name: keyfile
+          emptyDir: {}
+      {{- end }}
   # 每個 Pod 自己一顆雲端硬碟(PVC)。Pod 被刪重建,會掛回同一顆,資料就還在。
   volumeClaimTemplates:
     - metadata:
@@ -62,3 +120,51 @@ spec:
         resources:
           requests:
             storage: {{ .Values.mongo.storage }}
+{{- if $rs.enabled }}
+---
+# replica set 初始化:mongod 帶 --replSet 啟動後,還要對其中一個節點下 rs.initiate() 才會成立。
+# 冪等:已經初始化過就只檢查狀態、不動。ArgoCD 在「所有資源同步完成且 Healthy」之後才跑(PostSync)。
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mongo-rs-init
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    # 直接用 helm install / upgrade 時(不經過 ArgoCD)的對應設定;ArgoCD 看到自己的 hook 就會忽略這兩行。
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: init
+          image: "{{ .Values.mongo.image }}"
+          envFrom:
+            - secretRef:
+                name: {{ .Values.mongo.secretName }}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              m() { mongosh --quiet --host "$1" -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "$2"; }
+              H0="{{ include "chatbot.mongoMember" (dict "i" 0 "root" $) }}"
+              echo "waiting for $H0"
+              for _ in $(seq 1 60); do m "$H0" 'db.adminCommand("ping").ok' 2>/dev/null | grep -q 1 && break; sleep 2; done
+              if [ "$(m "$H0" 'try { rs.status().ok } catch (e) { 0 }')" = "1" ]; then
+                echo "replica set already initialised"
+              else
+                echo "initiating {{ $rs.name }}"
+                m "$H0" 'rs.initiate({_id: "{{ $rs.name }}", members: [{{ range $i := until (int $rs.members) }}{{ if $i }}, {{ end }}{_id: {{ $i }}, host: "{{ include "chatbot.mongoMember" (dict "i" $i "root" $) }}"}{{ end }}]})'
+              fi
+              for _ in $(seq 1 90); do
+                # 剛 initiate 完會有一小段「全部 SECONDARY、還沒選出 PRIMARY」的時間,所以兩個條件都要看
+                s=$(m "$H0" 'const c = x => rs.status().members.filter(m => m.stateStr === x).length; c("PRIMARY") + "/" + c("SECONDARY")' 2>/dev/null || echo "?")
+                echo "PRIMARY/SECONDARY: $s"
+                [ "$s" = "1/{{ sub (int $rs.members) 1 }}" ] && exit 0
+                sleep 2
+              done
+              echo "replica set did not become healthy in time"; exit 1
+{{- end }}

@@ -42,6 +42,9 @@ The SDK defaults are 6 retries and no timeout. During an outage that silently mu
 ### 9. Graceful shutdown needs two mechanisms
 Deploys initially produced 502s. When a pod is deleted, removal from the Service endpoints and SIGTERM happen at the same time, so the ingress kept sending requests to a pod that was shutting down. The fix combines a readiness probe (no traffic before the app listens) with `preStop: sleep 5` (time for the endpoint removal to propagate). After the fix, 3 consecutive deploys had 0 non-200 responses.
 
+### 10. MongoDB: majority writes, primary reads
+A write is confirmed once 2 of 3 members have it, so a failover cannot lose it. Reads go to the primary because the next turn needs what was just written, and a secondary may lag. The members' key file is derived from the root password to avoid another hand-made Secret; production should use a separate random key. Numbers in [mongo-failover-drill.md](mongo-failover-drill.md).
+
 ## Part 2 — Known limitations (stated honestly)
 
 ### Release pipeline
@@ -51,7 +54,7 @@ Deploys initially produced 502s. When a pod is deleted, removal from the Service
 
 ### Capacity and availability
 - **Single-node AKS (B2ps_v2).** Node CPU requests are near the limit, so a third backend replica stays Pending. The HPA max of 5 is not reachable on this node, and losing the node takes the whole service down.
-- **MongoDB and Redis are single instances** with no replication and no backup policy. Losing Redis degrades the service (slower but working). Losing MongoDB makes `/chat` return 503.
+- **The MongoDB replica set protects against pod failure, not node failure:** all 3 members share the single AKS node. Redis is a single instance; losing it degrades the service (slower but working). Losing 2 of 3 MongoDB members makes `/chat` return 503. There is no backup policy.
 - **LLM calls have no circuit breaker**, only retries capped at 2x ([incident-drill.md](incident-drill.md)). Redis does have one; its state is per pod, so replicas trip and recover independently ([circuit-breaker-drill.md](circuit-breaker-drill.md)).
 - **`/chat` is synchronous and runs in the framework's thread pool (about 40 threads per pod).** Each in-flight request holds a thread while it waits for Gemini, so one pod handles roughly 4 requests/s when the LLM takes 10 s. Beyond that, requests queue and latency keeps growing, and the CPU-based HPA does not react because the threads are waiting on I/O. A local simulation (scaled down 50x) showed this: at 6 requests/s against a 4 requests/s capacity, per-request latency kept rising for the whole run, while an all-async version stayed flat.
   - `/health` is `async def` on purpose, so probes are not queued behind `/chat` when the pool is full (otherwise readiness fails, the pod leaves the Service, and load shifts onto the remaining pods).

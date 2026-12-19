@@ -16,6 +16,7 @@ Every claim below links to a measured result.
 | **SLOs & alerting** | 99% availability, 95% of `/chat` < 12 s. Multi-window burn-rate alerts, a token-cost spike alert, and a retry-amplification alert. | [SLO.md](docs/SLO.md), `mychart/templates/prometheusrule.yaml` |
 | **Resilience** | Explicit LLM timeout and capped retries with exponential backoff + jitter. Redis outage degrades to MongoDB instead of failing. | [incident-drill.md](docs/incident-drill.md): retry storm cut from **7.0 → 2.0** LLM calls per request and **47.7 s → 6.5 s** per failing request. Redis outage gave **0 errors**. |
 | **Circuit breaker** | After repeated Redis failures the backend skips Redis and reads MongoDB directly, then probes every 30 s and recovers by itself. Metrics and an alert included. | [circuit-breaker-drill.md](docs/circuit-breaker-drill.md): median latency with Redis unreachable **1,548 ms → 24 ms**, **0 errors** (local k3s). |
+| **Database failover** | 3-member MongoDB replica set with majority writes and primary reads. One values switch returns to a single node for local use. | [mongo-failover-drill.md](docs/mongo-failover-drill.md): primary crashed 3 times, writes resumed in **10.2–10.6 s**, **0 acknowledged messages lost** (local k3s). |
 | **Kubernetes ops** | Helm chart with requests/limits, HPA (1–5), readiness/liveness probes, `preStop` graceful shutdown, per-IP rate limiting at the ingress. | `mychart/` |
 | **Config automation** | An Ansible playbook validates input, edits the ConfigMap values in git, and lets ArgoCD roll it out (idempotent, `--check --diff` preview). | [ansible/README.md](ansible/README.md) |
 
@@ -152,7 +153,8 @@ VITE_DEV_BACKEND=http://localhost:8000 npm run dev
 ```
 
 The root `docker-compose.yml` is an early local setup. It has no Redis and does not connect the backend to MongoDB,
-so the backend falls back to an in-process dict. Use AKS to see the real MongoDB + Redis + multi-replica behaviour.
+so the backend falls back to an in-process dict. Use a cluster to see the real MongoDB + Redis + multi-replica behaviour.
+On a small local cluster, `--set mongo.replicaSet.enabled=false` runs MongoDB as a single node.
 
 ## Deploy to AKS (summary)
 
