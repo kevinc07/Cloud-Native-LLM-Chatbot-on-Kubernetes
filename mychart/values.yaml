@@ -79,7 +79,7 @@ mongo:
   serverSelectionTimeoutMs: 15000  # 選舉期間等新 primary。要大於 crash 後的選舉時間(實測 10.1~10.8 秒);設 10 秒會剛好差一點而回 503
   wiredTigerCacheGB: 0.25     # 不設的話每個 mongod 會依 node 記憶體(8GB)抓好幾 GB,三個擠同一台會爆
   resources:
-    requests: { cpu: 50m, memory: 256Mi }
+    requests: { cpu: 25m, memory: 256Mi }  # AKS 單一 node 預留量已 ~95%;實測每個成員只用 4~9m,25m 才放得下 3 個並保留滾動更新的空間
     limits: { memory: 640Mi }
 
 # Day 20:Redis 快取(cache-aside)。資料真相在 mongo,這裡丟了可重建。
