@@ -16,6 +16,7 @@ main.py 只呼叫這裡的 get_history / append_turn,不直接碰 pymongo 或 re
 """
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import quote_plus
@@ -24,16 +25,38 @@ from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from redis.exceptions import RedisError
 
-from metrics import CACHE_REQUESTS
+from circuit_breaker import ALLOW, DENY, PROBE, STATE_VALUE, CircuitBreaker
+from metrics import CACHE_REQUESTS, REDIS_BREAKER_DEGRADED, REDIS_BREAKER_STATE, REDIS_BREAKER_TRIPS
 
 __all__ = ["ChatHistoryStore", "PyMongoError", "DuplicateKeyError"]
 
 KEY_PREFIX = "chat:"
 TITLE_MAX_CHARS = 30
+DIRTY_MAX = 10_000  # breaker 跳閘期間記住「快取可能過期」的對話數上限,超過就退回 SCAN 清理
+
+
+class _Bypassed(Exception):
+    """breaker 跳閘中,這次沒有碰 Redis。不是錯誤,呼叫端直接走降級路徑。"""
+
+
+def make_breaker() -> CircuitBreaker:
+    """參數可由環境變數調整(values.yaml 的 redis.breaker.*);預設值的理由見 docs/circuit-breaker-drill.md。"""
+    return CircuitBreaker(
+        consecutive_failures=int(os.getenv("REDIS_BREAKER_CONSECUTIVE_FAILURES", "5")),
+        window_seconds=float(os.getenv("REDIS_BREAKER_WINDOW_SECONDS", "10")),
+        failure_rate=float(os.getenv("REDIS_BREAKER_FAILURE_RATE", "0.5")),
+        min_calls=int(os.getenv("REDIS_BREAKER_MIN_CALLS", "10")),
+        open_seconds=float(os.getenv("REDIS_BREAKER_OPEN_SECONDS", "30")),
+        on_state_change=lambda old, new: (
+            REDIS_BREAKER_STATE.set(STATE_VALUE[new]),
+            print(f"[redis] circuit breaker {old} -> {new}", flush=True),
+        ),
+        on_trip=lambda: REDIS_BREAKER_TRIPS.inc(),
+    )
 
 
 class ChatHistoryStore:
-    def __init__(self, col=None, redis_client=None, ttl_seconds=1800, max_messages=20):
+    def __init__(self, col=None, redis_client=None, ttl_seconds=1800, max_messages=20, breaker=None):
         # col=None(沒設 Mongo,例如本機直接跑)→ 退回程序內的 dict,只供開發用。
         self._col = col
         self._redis = redis_client
@@ -42,6 +65,15 @@ class ChatHistoryStore:
         self._index_ready = False
         self._local: dict[str, list[dict]] = {}
         self._local_meta: dict[str, dict] = {}  # 無 Mongo 時:cid → {user_id, title, updated_at}
+        # breaker 跳閘期間,我們「寫了 Mongo 但沒能更新 / 刪除 Redis」的對話。Redis 恢復時,
+        # 裡面可能還留著舊資料(例如只是網路中斷、Redis 沒重啟),所以恢復的當下要把這些 key 清掉,
+        # 否則下一次讀取會命中過期的歷史(少了跳閘期間的對話)。
+        self._breaker = breaker
+        self._dirty: set[str] = set()
+        self._dirty_overflow = False
+        self._dirty_lock = threading.Lock()
+        if breaker is not None:
+            breaker._on_close = self._invalidate_dirty
 
     @property
     def enabled(self) -> bool:
@@ -83,12 +115,68 @@ class ChatHistoryStore:
                 socket_timeout=0.5,
                 decode_responses=True,
             )
+        breaker = make_breaker() if redis_client is not None and os.getenv("REDIS_BREAKER_ENABLED", "true").lower() == "true" else None
         return cls(
             col=col,
             redis_client=redis_client,
             ttl_seconds=int(os.getenv("REDIS_TTL_SECONDS", "1800")),
             max_messages=int(os.getenv("HISTORY_MAX_MESSAGES", "20")),
+            breaker=breaker,
         )
+
+    # ---- Redis 呼叫的統一入口(circuit breaker)---------------------------------------
+    def _rx(self, fn, *args, **kwargs):
+        """所有 Redis 指令都經過這裡。breaker 跳閘 → 直接丟 _Bypassed(不碰 Redis、不等逾時);
+        否則照常呼叫,並把成功/失敗回報給 breaker。"""
+        br = self._breaker
+        if br is None:
+            return fn(*args, **kwargs)
+        verdict = br.allow()
+        if verdict == DENY:
+            REDIS_BREAKER_DEGRADED.inc()
+            raise _Bypassed()
+        if verdict == PROBE:
+            # 半開:先用 PING 試探,確認 Redis 回來了,並在「真正的指令」之前先清掉過期 key
+            # (避免這次讀取就命中舊資料)。PING 失敗 → 重新跳閘,這次請求降級。
+            try:
+                self._redis.ping()
+            except RedisError:
+                br.record_failure()
+                REDIS_BREAKER_DEGRADED.inc()
+                raise _Bypassed()
+            br.record_success()  # 觸發 on_close → _invalidate_dirty
+        try:
+            result = fn(*args, **kwargs)
+        except RedisError:
+            br.record_failure()
+            raise
+        br.record_success()
+        return result
+
+    def _mark_dirty(self, conversation_id: str) -> None:
+        with self._dirty_lock:
+            if len(self._dirty) >= DIRTY_MAX:
+                self._dirty_overflow = True
+                self._dirty.clear()
+            if not self._dirty_overflow:
+                self._dirty.add(conversation_id)
+
+    def _invalidate_dirty(self) -> None:
+        """breaker 從跳閘恢復為 closed 時呼叫:清掉跳閘期間可能過期的 key。失敗只記 log,TTL 兜底。"""
+        with self._dirty_lock:
+            ids, overflow = list(self._dirty), self._dirty_overflow
+            self._dirty.clear()
+            self._dirty_overflow = False
+        try:
+            if overflow:  # 記不下了:掃描所有 chat:* 清掉(代價:全部對話下次讀取都 miss 一次)
+                for key in self._redis.scan_iter(match=KEY_PREFIX + "*", count=500):
+                    self._redis.delete(key)
+            elif ids:
+                self._redis.delete(*[KEY_PREFIX + i for i in ids])
+            if ids or overflow:
+                print(f"[redis] recovery: invalidated {'all' if overflow else len(ids)} possibly stale cache keys", flush=True)
+        except RedisError as e:
+            print(f"[redis] recovery invalidation failed (TTL will expire them): {e}", flush=True)
 
     # ---- Mongo ------------------------------------------------------------
     def ensure_index(self) -> None:
@@ -123,11 +211,13 @@ class ChatHistoryStore:
         cache_ok = self._redis is not None
         if cache_ok:
             try:
-                raw = self._redis.lrange(key, 0, -1)
+                raw = self._rx(self._redis.lrange, key, 0, -1)
                 if raw:
                     CACHE_REQUESTS.labels("hit").inc()
                     return [json.loads(x) for x in raw]
                 CACHE_REQUESTS.labels("miss").inc()
+            except _Bypassed:
+                cache_ok = False  # breaker 跳閘:直讀 Mongo,不記 error(跳閘本身有專屬指標)
             except RedisError as e:
                 cache_ok = False
                 CACHE_REQUESTS.labels("error").inc()
@@ -139,12 +229,17 @@ class ChatHistoryStore:
         return history
 
     def _refill(self, key: str, history: list[dict]) -> None:
-        try:
+        def run():
             pipe = self._redis.pipeline()  # 預設 transaction=True(MULTI/EXEC)
             pipe.delete(key)
             pipe.rpush(key, *[json.dumps(m, ensure_ascii=False) for m in history])
             pipe.expire(key, self._ttl)
             pipe.execute()
+
+        try:
+            self._rx(run)
+        except _Bypassed:
+            pass
         except RedisError as e:
             print(f"[redis] refill failed (ignored): {e}", flush=True)
 
@@ -272,9 +367,12 @@ class ChatHistoryStore:
             return False
         if self._redis is not None:
             try:
-                self._redis.delete(KEY_PREFIX + conversation_id)
+                self._rx(self._redis.delete, KEY_PREFIX + conversation_id)
+            except _Bypassed:
+                self._mark_dirty(conversation_id)  # 已刪的對話不能在 Redis 恢復後又「復活」
             except RedisError as e:
-                print(f"[redis] delete failed (TTL will expire it): {e}", flush=True)
+                self._mark_dirty(conversation_id)
+                print(f"[redis] delete failed (marked for cleanup, TTL as backstop): {e}", flush=True)
         return True
 
     def _update_cache(self, conversation_id: str, user_text: str, bot_text: str) -> None:
@@ -294,13 +392,15 @@ class ChatHistoryStore:
                 pipe.expire(key, self._ttl)
 
         try:
-            self._redis.transaction(txn, key)
+            self._rx(self._redis.transaction, txn, key)
+        except _Bypassed:
+            self._mark_dirty(conversation_id)  # Mongo 已寫、Redis 沒更新:恢復時要清掉這個 key
         except RedisError as e:
             print(f"[redis] write failed, invalidating key: {e}", flush=True)
             try:
-                self._redis.delete(key)
-            except RedisError:
-                pass  # 連 DEL 都失敗:交給 TTL 兜底
+                self._rx(self._redis.delete, key)
+            except (RedisError, _Bypassed):
+                self._mark_dirty(conversation_id)  # 連 DEL 都失敗:恢復時清掉;TTL 是最後一道兜底
 
 
 def _make_title(text: str) -> str:

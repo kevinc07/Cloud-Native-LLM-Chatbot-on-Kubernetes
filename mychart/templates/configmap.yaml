@@ -18,6 +18,12 @@ data:
 {{- if .Values.redis.enabled }}
   REDIS_HOST: "redis"
   REDIS_TTL_SECONDS: {{ .Values.redis.ttlSeconds | quote }}
+  REDIS_BREAKER_ENABLED: {{ .Values.redis.breaker.enabled | quote }}
+  REDIS_BREAKER_CONSECUTIVE_FAILURES: {{ .Values.redis.breaker.consecutiveFailures | quote }}
+  REDIS_BREAKER_WINDOW_SECONDS: {{ .Values.redis.breaker.windowSeconds | quote }}
+  REDIS_BREAKER_FAILURE_RATE: {{ .Values.redis.breaker.failureRate | quote }}
+  REDIS_BREAKER_MIN_CALLS: {{ .Values.redis.breaker.minCalls | quote }}
+  REDIS_BREAKER_OPEN_SECONDS: {{ .Values.redis.breaker.openSeconds | quote }}
 {{- end }}
 {{- if .Values.fakeLlm.enabled }}
   FAKE_LLM: "true"

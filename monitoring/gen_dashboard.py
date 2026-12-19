@@ -110,6 +110,20 @@ panels.append(panel(
     ['sum by (result) (rate(cache_requests_total[1m]))'], 6, 28, 18, 6, unit="reqps", legend=["{{result}}"],
     desc="error 出現 = Redis 連不上,系統已降級為直讀 Mongo(變慢但不壞)。"))
 
+# ---- Day 31:Redis circuit breaker --------------------------------------------
+panels.append(panel(
+    "Redis breaker 狀態", "stat",
+    ['max(redis_breaker_state)'],
+    0, 34, 6, 6, unit="short", decimals=0,
+    desc="0 = closed(正常)、1 = open(跳閘,跳過 Redis 直讀 Mongo)、2 = half-open(試探中)。取所有 pod 的最大值。",
+    thresholds=[(None, "green"), (1, "red")]))
+panels.append(panel(
+    "Breaker 跳閘次數 / 降級操作數 (每分鐘)", "timeseries",
+    ['sum(increase(redis_breaker_trips_total[1m]))',
+     'sum(increase(redis_breaker_degraded_requests_total[1m]))'],
+    6, 34, 18, 6, unit="short", legend=["跳閘次數", "降級的 Redis 操作數"],
+    desc="降級操作數 = breaker open 時被直接跳過的 Redis 讀/寫/刪。這段時間請求只讀 Mongo:變慢但不會錯。"))
+
 # ---- Day 13:SLO 區塊(放最上面,先看「有沒有守住承諾」)-----------------------
 SLO_H = 12
 for p_ in panels:

@@ -19,7 +19,7 @@ Tip: tell each story in about 2 minutes. Situation + Task in 2–3 sentences, mo
   - I made MongoDB the single source of truth and added Redis as a cache-aside layer: read Redis, fall back to MongoDB on a miss and refill, and fall back to MongoDB if Redis is down. Writes go to MongoDB first and only then update Redis, using a `WATCH`/`MULTI` transaction.
   - I wrote unit tests with fakeredis for hit, miss, Redis-down and write-failure paths.
 - **Result:** After the fix, history grew by exactly 2 per turn no matter which pod answered. In the later Redis outage drill, all 15 requests during the outage returned 200 with full history.
-- **Limitation / what I'd do next:** Concurrent requests on the same conversation are not locked, and a Redis outage costs ~1 s per request because there's no circuit breaker.
+- **Limitation / what I'd do next:** Concurrent requests on the same conversation are not locked. A Redis outage used to cost ~1 s per request; I later added a circuit breaker ([drill](../circuit-breaker-drill.md)).
 
 ## 2. Getting deployments to zero errors
 **Maps to:** readiness/liveness probes, graceful shutdown, end-to-end GitOps verification
@@ -44,7 +44,7 @@ Tip: tell each story in about 2 minutes. Situation + Task in 2–3 sentences, mo
   - I moved retries out of the SDK into our own policy: per-call timeout of 20 s, at most 2 attempts, exponential backoff with jitter, a 30 s overall deadline, and no retry on 429 (quota exhausted).
   - I added a metric for every attempt, `llm_attempts_total`, and an alert when attempts per request exceed 1.5.
 - **Result:** LLM calls per request dropped from **7.0 to 2.0**, and time to fail dropped from **47.7 s to 6.5 s**. In a hang scenario the request now fails in 10.6 s instead of waiting indefinitely. The new alert and the SLO fast-burn alerts fired during the storm.
-- **Limitation:** 2× is still amplification during a full outage. The next step is a circuit breaker. I also note the measurement caveat: my load clients were closed-loop, so per-request amplification is the right metric, not total call rate.
+- **Limitation:** 2× is still amplification during a full outage. The next step is a circuit breaker on LLM calls (Redis already has one). I also note the measurement caveat: my load clients were closed-loop, so per-request amplification is the right metric, not total call rate.
 
 ## 4. Setting an SLO from data instead of a template
 **Maps to:** latency SLO, multi-window burn-rate alerts, token-cost alert

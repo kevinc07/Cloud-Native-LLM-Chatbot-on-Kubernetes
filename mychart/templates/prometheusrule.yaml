@@ -152,4 +152,17 @@ spec:
           annotations:
             summary: "LLM retry amplification is high (possible retry storm)"
             description: {{ printf "Each /chat makes more than %v LLM calls on average, for 3 minutes. Check whether Gemini is slow or failing, and the llm.maxAttempts setting." .Values.slo.retry.amplificationThreshold | quote }}
+
+        # Redis 降級不能靜默:breaker 跳閘(state > 0:open 或 half-open)持續超過 N 分鐘就告警。
+        # 服務本身仍然正常(讀 Mongo),所以是 ticket 而非 page;但「變慢又沒人知道」正是要避免的。
+        # 注意 state 只在有請求進來時才會更新:完全沒流量的 pod 會一直停在上次的狀態。
+        - alert: RedisCircuitBreakerOpen
+          expr: redis_breaker_state > 0
+          for: {{ .Values.slo.redisBreaker.openForMinutes }}m
+          labels:
+            severity: ticket
+            slo: redis-cache
+          annotations:
+            summary: "Redis circuit breaker is open (cache bypassed)"
+            description: {{ printf "Pod %s has had its Redis circuit breaker open or half-open for more than %v minutes. Requests are served from MongoDB only (slower, no cache). Check the Redis pod and cache_requests_total{result=\"error\"}." "{{ $labels.pod }}" .Values.slo.redisBreaker.openForMinutes | quote }}
 {{- end }}

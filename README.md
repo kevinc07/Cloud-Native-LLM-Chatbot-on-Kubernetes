@@ -15,6 +15,7 @@ Every claim below links to a measured result.
 | **Stateless service + cache** | Conversation history lives in MongoDB (source of truth), with a Redis cache-aside layer. Any replica can continue any conversation. | [day9-memory-bug.md](docs/day9-memory-bug.md) shows the bug before the fix (history lost across 5 replicas). `scripts/memory_test.py` verifies the fix. |
 | **SLOs & alerting** | 99% availability, 95% of `/chat` < 12 s. Multi-window burn-rate alerts, a token-cost spike alert, and a retry-amplification alert. | [SLO.md](docs/SLO.md), `mychart/templates/prometheusrule.yaml` |
 | **Resilience** | Explicit LLM timeout and capped retries with exponential backoff + jitter. Redis outage degrades to MongoDB instead of failing. | [incident-drill.md](docs/incident-drill.md): retry storm cut from **7.0 → 2.0** LLM calls per request and **47.7 s → 6.5 s** per failing request. Redis outage gave **0 errors**. |
+| **Circuit breaker** | After repeated Redis failures the backend skips Redis and reads MongoDB directly, then probes every 30 s and recovers by itself. Metrics and an alert included. | [circuit-breaker-drill.md](docs/circuit-breaker-drill.md): median latency with Redis unreachable **1,548 ms → 24 ms**, **0 errors** (local k3s). |
 | **Kubernetes ops** | Helm chart with requests/limits, HPA (1–5), readiness/liveness probes, `preStop` graceful shutdown, per-IP rate limiting at the ingress. | `mychart/` |
 | **Config automation** | An Ansible playbook validates input, edits the ConfigMap values in git, and lets ArgoCD roll it out (idempotent, `--check --diff` preview). | [ansible/README.md](ansible/README.md) |
 
@@ -173,7 +174,7 @@ After that, the day-to-day workflow is just `git push`.
 ## Design trade-offs and known limitations
 
 [docs/design.md](docs/design.md) explains why each choice was made, what was deliberately left out,
-and the gaps that remain. Examples: no real authentication, single-node cluster, no circuit breaker,
+and the gaps that remain. Examples: no real authentication, single-node cluster,
 and a release-stage race between pipelines.
 
 ## Tech stack

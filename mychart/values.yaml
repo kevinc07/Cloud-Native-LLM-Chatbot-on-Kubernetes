@@ -75,6 +75,14 @@ redis:
   image: redis:7-alpine
   maxmemory: 64mb
   ttlSeconds: 1800          # 快取 30 分鐘沒被寫入就過期,下次讀取從 Mongo 重建
+  # Circuit breaker:Redis 壞掉時直接跳過它(讀 Mongo),不要每個請求都等逾時。預設值的理由見 docs/circuit-breaker-drill.md。
+  breaker:
+    enabled: true
+    consecutiveFailures: 5  # 連續失敗幾次跳閘(Redis 單次呼叫最多等 ~1 秒,所以最多容忍 ~5 秒的拖慢)
+    windowSeconds: 10       # 失敗率統計窗口
+    failureRate: 0.5        # 窗口內失敗率超過這個值跳閘
+    minCalls: 10            # 窗口內至少這麼多次呼叫才看失敗率(樣本太少會誤判)
+    openSeconds: 30         # 跳閘後等多久才放一個試探請求
   resources:
     requests: { cpu: 20m, memory: 32Mi }
     limits: { cpu: 200m, memory: 96Mi }
@@ -131,6 +139,9 @@ slo:
   # Day 27:平均每個 /chat 打 LLM 的次數,超過就視為重試放大。正常約 1;maxAttempts=2 的上限是 2。
   retry:
     amplificationThreshold: 1.5
+  # Redis breaker 跳閘(降級中)超過這麼久就告警:降級不能是靜默的。
+  redisBreaker:
+    openForMinutes: 5
   # 成本護欄:過去 1 小時 token 用量超過「前 23 小時平均每小時用量」的 N 倍就告警;
   # 另設絕對下限,避免沒有歷史資料(基準=0)時任何一點用量都告警。
   cost:

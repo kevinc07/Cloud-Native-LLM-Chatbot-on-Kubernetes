@@ -13,7 +13,7 @@ label 的基數要小:label 值的每一種組合都是一條獨立的時間序�
 import time
 
 from fastapi import Request
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 # --- HTTP 層(infra 觀測):每個端點的請求數與延遲 ---------------------------
 HTTP_REQUESTS = Counter(
@@ -65,6 +65,15 @@ CACHE_REQUESTS = Counter(
     ["result"],
 )
 
+# --- Redis circuit breaker(Day 31)----------------------------------------------
+# state: 0=closed(正常) 1=open(跳閘,降級讀 Mongo) 2=half_open(試探中)。每個 pod 各自一個 breaker。
+REDIS_BREAKER_STATE = Gauge("redis_breaker_state", "Redis circuit breaker state (0 closed, 1 open, 2 half-open)")
+REDIS_BREAKER_TRIPS = Counter("redis_breaker_trips_total", "Times the Redis circuit breaker tripped to open")
+# 跳閘期間「沒打 Redis、直接降級」的操作數(讀、回填、更新、刪除都算)。
+REDIS_BREAKER_DEGRADED = Counter(
+    "redis_breaker_degraded_requests_total", "Redis operations skipped because the breaker was open"
+)
+
 
 def init_series(model: str) -> None:
     """啟動時把已知的時間序列先建立成 0。
@@ -90,6 +99,7 @@ def init_series(model: str) -> None:
     LLM_LATENCY.labels(model)
     for result in ("hit", "miss", "error"):
         CACHE_REQUESTS.labels(result)
+    REDIS_BREAKER_STATE.set(0)
     for token_type in ("input", "output", "cache_read"):
         LLM_TOKENS.labels(model, token_type)
 
