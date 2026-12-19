@@ -83,7 +83,7 @@ Writes update or invalidate the key; keys have a 30-minute TTL; the model always
 I only need "send the last N messages". No branching, tool loops or human-in-the-loop. A checkpointer would add a state format and migrations without adding a feature.
 
 **Q: What happens when Redis goes down?**
-I tested it: 15 requests during the outage, all 200, history intact. But each request paid about 1 extra second waiting for the Redis timeout, so I added a circuit breaker. In a local drill with Redis unreachable, median latency went from 1,548 ms without it to 24 ms with it, still with no errors. The subtle part was recovery: Redis can come back holding old data, so the keys I couldn't update during the outage are deleted before Redis is used again.
+I tested it: 15 requests during the outage, all 200, history intact. But each request paid about 1 extra second waiting for the Redis timeout, so I added a circuit breaker. In a drill on AKS with Redis unreachable, median latency was 1,517 ms without it and 13 ms with it, still with no errors. The subtle part was recovery: Redis can come back holding old data, so the keys I couldn't update during the outage are deleted before Redis is used again.
 
 ## 5. LLM-specific
 

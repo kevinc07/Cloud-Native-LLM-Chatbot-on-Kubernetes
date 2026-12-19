@@ -2,11 +2,11 @@
 
 **Question:** when Redis is down, does the service stay fast, and does it recover by itself?
 
-**Answer:** yes. Median `/chat` latency during the outage stayed at **~24 ms** with the breaker, against **1,548 ms** without it. No request failed in any run.
+**Answer:** yes. Median `/chat` latency during the outage on AKS stayed at **12.9 ms** with the breaker, against **1,517 ms** without it. No request failed in any run.
 
 ## Environment
 
-Measured 2026-12-19 on a **local single-node k3s cluster** (Docker Desktop, arm64) running this chart: 1 backend pod, 3-node MongoDB, 1 Redis, and `FAKE_LLM` so Gemini latency does not hide the effect. One sequential client, 0.1 s between requests, one run per scenario. **On AKS: not measured (未量測).**
+Measured 2026-12-19 on **AKS** (one arm64 node) and on a **local single-node k3s cluster** (Docker Desktop, arm64). Both ran this chart with 1 backend pod, 3-node MongoDB, 1 Redis, and `FAKE_LLM` so Gemini latency does not hide the effect. One sequential client, 0.1 s between requests, one run per row. On AKS the client ran inside the backend pod. The scaled-to-0 case was not measured on AKS (未量測).
 
 Two kinds of failure:
 
@@ -15,16 +15,18 @@ Two kinds of failure:
 
 ## Results
 
-| Scenario | Breaker | p50 before | p50 during outage | p95 during outage | Non-200 |
-|---|---|---|---|---|---|
-| Blackhole | off | 24.9 ms | **1,548.1 ms** | 1,571.0 ms | 0 |
-| Blackhole | on | 23.4 ms | **23.5 ms** | 33.0 ms | 0 |
-| Scaled to 0 | off | 23.7 ms | **1,040.6 ms** | 1,563.2 ms | 0 |
-| Scaled to 0 | on | 24.0 ms | **23.7 ms** | 30.9 ms | 0 |
+| Cluster | Scenario | Breaker | p50 before | p50 during outage | p95 during outage | Non-200 |
+|---|---|---|---|---|---|---|
+| AKS | Blackhole | off | 12.4 ms | **1,517.4 ms** | 1,522.2 ms | 0 |
+| AKS | Blackhole | on | 12.7 ms | **12.9 ms** | 19.0 ms | 0 |
+| k3s | Blackhole | off | 24.9 ms | **1,548.1 ms** | 1,571.0 ms | 0 |
+| k3s | Blackhole | on | 23.4 ms | **23.5 ms** | 33.0 ms | 0 |
+| k3s | Scaled to 0 | off | 23.7 ms | **1,040.6 ms** | 1,563.2 ms | 0 |
+| k3s | Scaled to 0 | on | 24.0 ms | **23.7 ms** | 30.9 ms | 0 |
 
-"During outage" starts once the Redis pod is gone. Every acknowledged message was read back afterwards: 0 lost, 0 duplicated in all four runs.
+"During outage" starts once the Redis pod is gone. Every acknowledged message was read back afterwards: 0 lost, 0 duplicated in all six runs.
 
-Breaker timeline, blackhole run (from the backend log):
+Breaker timeline, k3s blackhole run (from the backend log):
 
 | Time (UTC) | Event |
 |---|---|
@@ -36,7 +38,7 @@ Breaker timeline, blackhole run (from the backend log):
 
 Only two requests were slow before it tripped (1.5 s and 1.0 s), plus the one that carried the failed probe (0.5 s).
 
-Recovery is not instant: the breaker closed about **29 s after Redis was Ready** in both runs, because it only probes every 30 s. The service is healthy during that time, just uncached.
+Recovery is not instant: the breaker closed about **25 s (AKS) to 29 s (k3s) after Redis was Ready**, because it only probes every 30 s. The service is healthy during that time, just uncached.
 
 ## How it works
 
@@ -55,7 +57,7 @@ Recovery is not instant: the breaker closed about **29 s after Redis was Ready**
 
 **Stale cache after recovery.** While the breaker is open, writes reach MongoDB but not Redis. If Redis comes back with its old data, it would serve a history with missing turns. The service remembers which conversations it could not update and deletes those keys before it uses Redis again.
 
-Metrics: `redis_breaker_state` (0 closed, 1 open, 2 half-open), `redis_breaker_trips_total`, `redis_breaker_degraded_requests_total`. The last one counts skipped Redis *operations*, so one `/chat` adds several. The `RedisCircuitBreakerOpen` alert fires when the breaker has not been closed for 5 minutes. The alert rule renders, but its firing was **not measured (未量測)**: the local cluster has no Prometheus.
+Metrics: `redis_breaker_state` (0 closed, 1 open, 2 half-open), `redis_breaker_trips_total`, `redis_breaker_degraded_requests_total`. The last one counts skipped Redis *operations*, so one `/chat` adds several. The `RedisCircuitBreakerOpen` alert fires when the breaker has not been closed for 5 minutes. The alert rule renders, but its firing was **not measured (未量測)**: the drills were shorter than 5 minutes.
 
 ## Reproduce
 

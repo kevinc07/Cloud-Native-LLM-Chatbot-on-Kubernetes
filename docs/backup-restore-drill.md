@@ -2,7 +2,7 @@
 
 **Question:** if the conversation database is deleted, can it be restored completely, and how long does it take?
 
-**Answer:** yes. In 3 rounds, 20,018 conversations were restored with an identical content hash in **1.0–1.4 s**.
+**Answer:** yes. In 3 rounds, on AKS, 20,000 conversations were restored with an identical content hash in **7.2–8.0 s**.
 
 Replication does not replace backups: a mistaken delete is copied to every replica immediately.
 
@@ -10,22 +10,25 @@ Replication does not replace backups: a mistaken delete is copied to every repli
 
 | | Meaning | Target | Measured |
 |---|---|---|---|
-| **RPO** | How much recent data may be lost | 24 h (one backup per day) | Everything written after the last backup is lost, confirmed in all 3 rounds. **Backups are started by hand, so the real RPO is the time since someone last ran the script.** |
-| **RTO** | How long until service is back | 15 min | The restore command took 1.0–1.4 s. Time to notice the problem and decide to restore: not measured (未量測). |
+| **RPO** | How much recent data may be lost | 24 h (one backup per day) | Everything written after the last backup is lost, confirmed in all 3 k3s rounds. **Backups are started by hand, so the real RPO is the time since someone last ran the script.** |
+| **RTO** | How long until service is back | 15 min | The restore command took 7.2–8.0 s on AKS. Time to notice the problem and decide to restore: not measured (未量測). |
 
 ## Environment
 
-Measured 2026-12-19 on a **local single-node k3s cluster** (Docker Desktop, arm64) with the 3-member replica set. 20,018 conversations, 71.4 MB of data. The generated text is repetitive and compresses unusually well, so real backups will be larger for the same data. **On AKS: not measured (未量測)**; the backup is streamed over the network there and will be slower.
+Measured 2026-12-19 on **AKS** (20,000 conversations, 70.7 MB) and on a **local single-node k3s cluster** (20,018 conversations, 71.4 MB), both with the 3-member replica set. On AKS the drill used a separate database, `chatbot_drill`, so real conversations were never deleted. The generated text is repetitive and compresses unusually well, so real backups will be larger for the same data. AKS is slower because the backup is streamed between the cluster and the laptop.
 
 ## Results
 
-| Round | Backup | Archive | After delete | Restore | Content hash vs. before |
-|---|---|---|---|---|---|
-| 1 | 0.94 s | 3.25 MB | 0 conversations | 1.40 s | identical |
-| 2 | 0.52 s | 3.25 MB | 0 conversations | 1.00 s | identical |
-| 3 | 0.55 s | 3.25 MB | 0 conversations | 1.04 s | identical |
+| Cluster | Round | Backup | Archive | After delete | Restore | Content hash vs. before |
+|---|---|---|---|---|---|---|
+| AKS | 1 | 3.83 s | 3.26 MB | 0 conversations | 7.32 s | identical |
+| AKS | 2 | 3.38 s | 3.26 MB | 0 conversations | 7.98 s | identical |
+| AKS | 3 | 3.23 s | 3.26 MB | 0 conversations | 7.16 s | identical |
+| k3s | 1 | 0.94 s | 3.25 MB | 0 conversations | 1.40 s | identical |
+| k3s | 2 | 0.52 s | 3.25 MB | 0 conversations | 1.00 s | identical |
+| k3s | 3 | 0.55 s | 3.25 MB | 0 conversations | 1.04 s | identical |
 
-The hash is MongoDB's `dbHash` of the `conversations` collection. Each round also checked that:
+The hash is MongoDB's `dbHash` of the `conversations` collection. Each k3s round also checked that:
 
 - a 50-message conversation returned 404 through the API after the delete, and came back complete and in order after the restore
 - a conversation written after the backup was gone after the restore, as expected (that is the RPO)
